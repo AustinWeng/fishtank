@@ -1,0 +1,994 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src https://api.thingspeak.com; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#fbfcfc" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#121718" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="data:,">
+<title>魚缸監控</title>
+<style>
+/* ---------- 色彩 token：淺色 ---------- */
+:root {
+  color-scheme: light;
+  --bg: #fbfcfc;            /* 頁面與圖表共用的底色 */
+  --ink: #0f1617;           /* 主要文字 */
+  --ink-2: #4a5557;         /* 次要文字 */
+  --muted: #667173;         /* 軸標、說明（對底色約 5:1） */
+  --rule: #e3e8e9;          /* 分隔線 */
+  --grid: #e8eced;          /* 圖表格線 */
+  --axis: #c5cecf;          /* 基線 */
+  --accent: #00899c;        /* 主色（資料線）；已用 dataviz 驗證器驗過 */
+  --accent-wash: rgba(0, 137, 156, 0.10);
+  --track: #d7e9ec;         /* 水位條的底軌：主色的淺階 */
+  --skeleton: #edf1f2;
+  --btn-bg: #eef2f3;
+  --btn-on-bg: #0f1617;
+  --btn-on-ink: #ffffff;
+  --tip-bg: #ffffff;
+  --tip-border: rgba(15, 22, 23, 0.12);
+  --tip-shadow: 0 4px 14px rgba(15, 22, 23, 0.10);
+  --good: #0ca30c;
+  --warning: #e39e00;
+  --serious: #ec835a;
+  --critical: #d03b3b;
+  --notice-bg: #fff5e6;
+  --notice-ink: #6b4300;
+}
+/* ---------- 色彩 token：深色（另外挑過的階，不是反相） ---------- */
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --bg: #121718;
+    --ink: #e8eded;
+    --ink-2: #b3bdbe;
+    --muted: #8d989a;
+    --rule: #263031;
+    --grid: #1f2829;
+    --axis: #364243;
+    --accent: #2aa9a8;
+    --accent-wash: rgba(42, 169, 168, 0.14);
+    --track: #1d3536;
+    --skeleton: #1c2324;
+    --btn-bg: #1d2526;
+    --btn-on-bg: #e8eded;
+    --btn-on-ink: #121718;
+    --tip-bg: #1b2223;
+    --tip-border: rgba(255, 255, 255, 0.12);
+    --tip-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+    --good: #1fb51f;
+    --warning: #fab219;
+    --serious: #ec835a;
+    --critical: #e66767;
+    --notice-bg: #2e2412;
+    --notice-ink: #f3d79c;
+  }
+}
+
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif;
+  font-size: 15px;
+  line-height: 1.55;
+}
+.wrap {
+  max-width: 760px;
+  margin: 0 auto;
+  padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) 32px max(16px, env(safe-area-inset-left));
+}
+@media (min-width: 640px) { .wrap { padding: 32px 28px 40px; } }
+
+.num, .tnum { font-variant-numeric: tabular-nums; }
+.sr-only {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+}
+
+/* ---------- 頁首 ---------- */
+.top { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.top h1 { margin: 0; font-size: 15px; font-weight: 600; color: var(--ink-2); letter-spacing: 0.02em; }
+.demo-flag {
+  font-size: 12px; color: var(--notice-ink); background: var(--notice-bg);
+  padding: 2px 8px; border-radius: 4px;
+}
+
+/* ---------- 狀態列 ---------- */
+.status { display: flex; gap: 12px; align-items: flex-start; margin-top: 18px; }
+.status-icon { flex: 0 0 28px; width: 28px; height: 28px; margin-top: 1px; }
+.status-icon svg { display: block; width: 28px; height: 28px; }
+.status-text { min-width: 0; }
+.status-title { margin: 0; font-size: 21px; line-height: 1.35; font-weight: 650; }
+.status-detail { margin: 4px 0 0; color: var(--ink-2); font-size: 14px; }
+.status-detail:empty { display: none; }
+.status-time { margin: 6px 0 0; color: var(--muted); font-size: 13px; }
+
+.notice {
+  margin: 14px 0 0; padding: 8px 12px; border-radius: 6px;
+  background: var(--notice-bg); color: var(--notice-ink); font-size: 14px;
+}
+
+/* ---------- 兩個大數字 ---------- */
+.readings {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 20px;
+  margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--rule);
+}
+.reading { min-width: 0; }
+.reading-label { margin: 0; font-size: 13px; color: var(--ink-2); }
+.reading-value { margin: 2px 0 0; display: flex; align-items: baseline; gap: 4px; white-space: nowrap; }
+.reading-value .v { font-size: 46px; line-height: 1.05; font-weight: 600; letter-spacing: -0.01em; }
+.reading-value .u { font-size: 16px; color: var(--ink-2); font-weight: 500; }
+.reading-note { margin: 6px 0 0; font-size: 13px; color: var(--ink-2); }
+.reading-note:empty { display: none; }
+.readings.stale .reading-value { opacity: 0.5; }
+@media (min-width: 640px) { .reading-value .v { font-size: 54px; } }
+
+.meter { position: relative; height: 8px; margin-top: 12px; border-radius: 4px; background: var(--track); }
+.meter-fill { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 4px; background: var(--accent); }
+.meter.low .meter-fill { background: var(--critical); }
+.meter-tick { position: absolute; top: -4px; bottom: -4px; width: 2px; margin-left: -1px; background: var(--ink-2); border-radius: 1px; }
+.meter-scale { position: relative; height: 16px; margin-top: 4px; font-size: 11px; color: var(--muted); }
+.meter-scale span { position: absolute; transform: translateX(-50%); }
+.meter-scale span:first-child { transform: none; }
+.meter-scale span:last-child { transform: translateX(-100%); }
+.meter-help { margin: 2px 0 0; font-size: 12px; color: var(--muted); }
+
+/* ---------- 趨勢 ---------- */
+.trends { margin-top: 26px; padding-top: 18px; border-top: 1px solid var(--rule); }
+.trends-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.trends-head h2 { margin: 0; font-size: 15px; font-weight: 600; }
+.ranges { display: inline-flex; gap: 2px; padding: 2px; border-radius: 8px; background: var(--btn-bg); }
+.ranges button {
+  appearance: none; border: 0; margin: 0; cursor: pointer;
+  font: inherit; font-size: 13px; line-height: 1; color: var(--ink-2);
+  background: transparent; padding: 8px 11px; border-radius: 6px; min-height: 32px;
+}
+.ranges button[aria-pressed="true"] { background: var(--btn-on-bg); color: var(--btn-on-ink); font-weight: 600; }
+.ranges button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.coverage { margin: 10px 0 0; font-size: 13px; color: var(--muted); }
+.coverage:empty { display: none; }
+
+.chart { margin-top: 18px; }
+.chart-head { display: flex; align-items: baseline; gap: 6px; margin: 0 0 4px; }
+.chart-head h3 { margin: 0; font-size: 14px; font-weight: 600; }
+.chart-head .unit { font-size: 12px; color: var(--muted); }
+.plot { position: relative; height: 168px; touch-action: pan-y; outline: none; border-radius: 4px; transition: opacity 0.2s; }
+@media (min-width: 640px) { .plot { height: 200px; } }
+.plot:focus-visible { box-shadow: 0 0 0 2px var(--accent); }
+.plot svg { display: block; width: 100%; height: 100%; overflow: visible; }
+.plot.loading { opacity: 0.45; }
+.plot .empty {
+  position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+  color: var(--muted); font-size: 14px; border: 1px dashed var(--axis); border-radius: 6px;
+}
+.plot .empty[hidden] { display: none; }
+.tick { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.ref-label { fill: var(--muted); font-size: 11px; paint-order: stroke; stroke: var(--bg); stroke-width: 3px; stroke-linejoin: round; }
+.tip {
+  position: absolute; top: 0; left: 0; pointer-events: none; z-index: 2;
+  background: var(--tip-bg); border: 1px solid var(--tip-border); box-shadow: var(--tip-shadow);
+  border-radius: 6px; padding: 6px 9px; font-size: 12px; line-height: 1.35; white-space: nowrap;
+}
+.tip[hidden] { display: none; }
+.tip .tv { display: flex; align-items: center; gap: 6px; font-size: 14px; font-weight: 650; color: var(--ink); }
+.tip .tv i { display: inline-block; width: 12px; height: 2px; border-radius: 1px; background: var(--accent); }
+.tip .tt { color: var(--ink-2); font-variant-numeric: tabular-nums; }
+
+/* ---------- 裝置資訊與頁尾 ---------- */
+.device { margin-top: 26px; padding-top: 14px; border-top: 1px solid var(--rule); font-size: 13px; color: var(--ink-2); }
+.device dl { margin: 0; display: flex; flex-wrap: wrap; gap: 4px 18px; }
+.device dl > div { display: flex; gap: 6px; }
+.device dt { color: var(--muted); }
+.device dd { margin: 0; }
+.foot { margin-top: 14px; font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.foot a { color: var(--ink-2); text-underline-offset: 2px; }
+
+/* ---------- 第一次載入的骨架 ---------- */
+.sk { display: inline-block; background: var(--skeleton); border-radius: 4px; color: transparent !important; }
+body.booting .status-icon svg, body.booting .status-detail { visibility: hidden; }
+body.booting .status-icon { background: var(--skeleton); border-radius: 50%; }
+@media (prefers-reduced-motion: no-preference) {
+  .sk, body.booting .status-icon { animation: pulse 1.4s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity: 0.55; } }
+}
+@media (prefers-reduced-motion: reduce) { .plot { transition: none; } }
+</style>
+</head>
+<body class="booting">
+<main class="wrap">
+  <header class="top">
+    <h1>魚缸監控</h1>
+    <span class="demo-flag" id="demoFlag" hidden></span>
+  </header>
+
+  <section class="status" aria-live="polite" aria-atomic="true">
+    <div class="status-icon" id="statusIcon" aria-hidden="true"></div>
+    <div class="status-text">
+      <p class="status-title" id="statusTitle"><span class="sk">正在讀取最新資料……</span></p>
+      <p class="status-detail" id="statusDetail"></p>
+      <p class="status-time tnum" id="statusTime"><span class="sk">更新時間載入中</span></p>
+    </div>
+  </section>
+
+  <p class="notice" id="notice" role="status" hidden></p>
+
+  <section class="readings" id="readings" aria-label="目前讀數">
+    <div class="reading">
+      <p class="reading-label">水位</p>
+      <p class="reading-value"><span class="v" id="levelValue"><span class="sk">00</span></span><span class="u">mm</span></p>
+      <div class="meter" id="levelMeter" role="meter" aria-valuemin="0" aria-valuemax="100" aria-label="水位，量程 0 到 100 mm">
+        <div class="meter-fill" id="levelFill" style="width:0"></div>
+        <div class="meter-tick" style="left:20%"></div>
+        <div class="meter-tick" style="left:35%"></div>
+      </div>
+      <div class="meter-scale tnum" aria-hidden="true">
+        <span style="left:0">0</span><span style="left:20%">20</span><span style="left:35%">35</span><span style="left:100%">100</span>
+      </div>
+      <p class="meter-help">20 以下停過濾，35 以上恢復</p>
+      <p class="reading-note" id="levelNote"></p>
+    </div>
+    <div class="reading">
+      <p class="reading-label">水溫</p>
+      <p class="reading-value"><span class="v" id="tempValue"><span class="sk">00.0</span></span><span class="u">°C</span></p>
+      <p class="reading-note" id="tempNote"></p>
+    </div>
+  </section>
+
+  <section class="trends" aria-labelledby="trendsTitle">
+    <div class="trends-head">
+      <h2 id="trendsTitle">最近的變化</h2>
+      <div class="ranges" id="ranges" role="group" aria-label="時間範圍"></div>
+    </div>
+    <p class="coverage" id="coverage"></p>
+    <div id="charts"></div>
+  </section>
+
+  <section class="device" aria-label="裝置資訊">
+    <dl id="device">
+      <div><dt>WiFi 訊號</dt><dd id="devWifi">—</dd></div>
+      <div><dt>開機</dt><dd id="devUptime">—</dd></div>
+      <div><dt>可用記憶體</dt><dd id="devMem">—</dd></div>
+    </dl>
+  </section>
+
+  <footer class="foot">
+    <span>每 60 秒自動更新，時間為台灣時間。</span>
+    <a id="channelLink" href="https://thingspeak.mathworks.com/channels/3573331" rel="noopener noreferrer" target="_blank">ThingSpeak 原始資料</a>
+  </footer>
+</main>
+
+<script>
+'use strict';
+(function () {
+  /* =====================================================================
+   * 設定
+   * ===================================================================== */
+  var CHANNEL = 3573331;
+  var API = 'https://api.thingspeak.com/channels/' + CHANNEL + '/feeds.json';
+  var TZ_OFFSET = 8 * 3600e3;          // Asia/Taipei 固定 UTC+8，沒有日光節約
+  var OFFLINE_MS = 6 * 60e3;           // 超過 6 分鐘沒新資料視為離線
+  var REFRESH_MS = 60e3;
+  var TICK_MS = 10e3;                  // 「N 秒前」與離線判斷的本機重算間隔
+  var FETCH_TIMEOUT_MS = 15e3;
+  var STORE_KEY = 'fishtank-monitor.range';
+  var RANGES = [
+    { id: '6h',  label: '6 小時',  name: '近 6 小時',  query: 'minutes=360',        spanMs: 6 * 3600e3,  binMs: 0,           gapMs: 6 * 60e3 },
+    { id: '24h', label: '24 小時', name: '近 24 小時', query: 'minutes=1440',       spanMs: 24 * 3600e3, binMs: 0,           gapMs: 6 * 60e3 },
+    { id: '7d',  label: '7 天',    name: '近 7 天',    query: 'days=7&average=30',  spanMs: 7 * 864e5,   binMs: 30 * 60e3,   gapMs: 3 * 30 * 60e3 },
+    { id: '30d', label: '30 天',   name: '近 30 天',   query: 'days=30&average=240', spanMs: 30 * 864e5, binMs: 240 * 60e3,  gapMs: 3 * 240 * 60e3 }
+  ];
+
+  /* =====================================================================
+   * 純函式：格式化
+   * ===================================================================== */
+  function pad2(n) { return (n < 10 ? '0' : '') + n; }
+  function local(t) { return new Date(t + TZ_OFFSET); }
+  function fmtHM(t) { var d = local(t); return pad2(d.getUTCHours()) + ':' + pad2(d.getUTCMinutes()); }
+  function fmtMD(t) { var d = local(t); return (d.getUTCMonth() + 1) + '/' + d.getUTCDate(); }
+  function fmtStamp(t) { return fmtMD(t) + ' ' + fmtHM(t); }
+  function fmtStampSec(t) { var d = local(t); return fmtStamp(t) + ':' + pad2(d.getUTCSeconds()); }
+
+  function fmtAgo(ms) {
+    if (ms < 10e3) return '剛剛';
+    if (ms < 60e3) return Math.floor(ms / 1e3) + ' 秒前';
+    if (ms < 3600e3) return Math.floor(ms / 60e3) + ' 分鐘前';
+    if (ms < 48 * 3600e3) return Math.floor(ms / 3600e3) + ' 小時前';
+    return Math.floor(ms / 864e5) + ' 天前';
+  }
+  function fmtSpan(ms) {
+    if (ms < 3600e3) return Math.max(1, Math.floor(ms / 60e3)) + ' 分鐘';
+    if (ms < 48 * 3600e3) return Math.floor(ms / 3600e3) + ' 小時';
+    return Math.floor(ms / 864e5) + ' 天';
+  }
+  function fmtUptime(min) {
+    if (min < 60) return Math.round(min) + ' 分鐘';
+    if (min < 1440) return Math.floor(min / 60) + ' 小時 ' + Math.round(min % 60) + ' 分鐘';
+    return Math.floor(min / 1440) + ' 天 ' + Math.floor((min % 1440) / 60) + ' 小時';
+  }
+  function wifiWord(dbm) { return dbm >= -60 ? '良好' : dbm >= -70 ? '普通' : '偏弱'; }
+  function fmtNum(v, dec) { return v.toFixed(dec); }
+
+  /* =====================================================================
+   * 純函式：資料清洗（外部資料一律當成不可信）
+   * ===================================================================== */
+  function num(v) {
+    if (typeof v === 'number') return isFinite(v) ? v : null;
+    if (typeof v !== 'string') return null;
+    var s = v.trim();
+    if (!s) return null;
+    var n = Number(s);
+    return isFinite(n) ? n : null;
+  }
+  function within(n, lo, hi) { return n !== null && n >= lo && n <= hi ? n : null; }
+  function flag(v, allowed) { var n = num(v); return n !== null && allowed.indexOf(n) >= 0 ? n : null; }
+
+  function normalize(e) {
+    if (!e || typeof e !== 'object' || typeof e.created_at !== 'string') return null;
+    var t = Date.parse(e.created_at);
+    if (!isFinite(t)) return null;
+    var rawLevel = num(e.field1), rawTemp = num(e.field2);
+    var level = within(rawLevel, 0, 100), temp = within(rawTemp, -20, 60);
+    return {
+      t: t,
+      level: level, levelOut: rawLevel !== null && level === null,
+      temp: temp, tempOut: rawTemp !== null && temp === null,
+      low: flag(e.field3, [0, 1]),
+      code: flag(e.field4, [0, 1, 2]),
+      rssi: within(num(e.field5), -120, 0),
+      mem: within(num(e.field6), 0, 8192),
+      uptime: within(num(e.field7), 0, 1e8),
+      minMem: within(num(e.field8), 0, 8192)
+    };
+  }
+
+  function FeedError(kind, status) { this.kind = kind; this.status = status || 0; }
+  function errorText(err) {
+    if (!err) return '';
+    if (err.kind === 'http') return 'ThingSpeak 回應 HTTP ' + err.status;
+    if (err.kind === 'parse') return '回應不是正確的資料格式';
+    if (err.kind === 'shape') return '回應內容缺少資料欄位';
+    if (err.kind === 'timeout') return '連線逾時';
+    return '網路連線失敗';
+  }
+
+  /* resp = { ok, status, text }，回傳依時間排序、清洗過的資料 */
+  function parseFeed(resp) {
+    if (!resp.ok) throw new FeedError('http', resp.status);
+    var obj;
+    try { obj = JSON.parse(resp.text); } catch (e) { throw new FeedError('parse'); }
+    if (!obj || typeof obj !== 'object' || !Array.isArray(obj.feeds)) throw new FeedError('shape');
+    var out = [];
+    for (var i = 0; i < obj.feeds.length; i++) {
+      var n = normalize(obj.feeds[i]);
+      if (n) out.push(n);
+    }
+    out.sort(function (a, b) { return a.t - b.t; });
+    return out;
+  }
+
+  /* =====================================================================
+   * 純函式：狀態判斷
+   *   latest：最新一筆（normalize 過）或 null
+   *   now：現在的毫秒時間
+   *   err：最新一筆讀取失敗的錯誤或 null
+   *   回傳 { kind, tone, title, detail }
+   *   tone：good / warning / serious / critical / neutral
+   * ===================================================================== */
+  function deriveStatus(latest, now, err) {
+    if (!latest) {
+      if (err) return { kind: 'error', tone: 'serious', title: '讀不到資料，稍後自動重試', detail: errorText(err) + '。' };
+      return { kind: 'nodata', tone: 'serious', title: '還沒有收到任何資料', detail: '裝置可能還沒開始上傳，或頻道裡的資料已被清空。' };
+    }
+    var age = Math.max(0, now - latest.t);
+    if (age > OFFLINE_MS) {
+      return { kind: 'offline', tone: 'serious',
+        title: '已經 ' + fmtSpan(age) + '沒有收到資料，裝置可能斷電或斷網',
+        detail: '下方是最後一次收到的讀數，不代表現在的狀況。' };
+    }
+    if (latest.code === 1) {
+      return { kind: 'fault', tone: 'critical', title: '水位計讀不到，過濾維持原狀',
+        detail: '水位計已連續 5 分鐘沒有讀數，控制器暫時不改變過濾馬達的開關。' };
+    }
+    if (latest.code === 2) {
+      return { kind: 'uncal', tone: 'warning', title: '水位計未校正，水位暫不採用',
+        detail: '校正完成之前不會顯示水位。' };
+    }
+    if (latest.low === 1) {
+      return { kind: 'low', tone: 'critical', title: '水位過低，過濾已停止',
+        detail: '水位降到 20 mm 以下，控制器已關掉過濾馬達；補水到 35 mm 以上約兩分鐘後會自動恢復。' };
+    }
+    if (latest.code === null || latest.low === null) {
+      return { kind: 'nostate', tone: 'warning', title: '收到資料，但這一筆沒有狀態資訊',
+        detail: '裝置可能剛開機，下一筆通常就會恢復。' };
+    }
+    if (latest.level === null) {
+      return { kind: 'nolevel', tone: 'warning', title: '暫時沒有水位讀數，過濾運轉中',
+        detail: latest.levelOut ? '水位計回傳的數值超出 0 到 100 mm 的量程。' : '裝置有連線，但這一筆沒有水位。' };
+    }
+    return { kind: 'ok', tone: 'good', title: '水位正常，過濾運轉中', detail: '' };
+  }
+
+  function levelReason(latest) {
+    if (!latest || latest.level !== null) return '';
+    if (latest.levelOut) return '讀數超出 0 到 100 mm 的量程';
+    if (latest.code === 1) return '水位計讀不到';
+    if (latest.code === 2) return '水位計未校正';
+    return '這一筆沒有水位讀數';
+  }
+  function tempReason(latest) {
+    if (!latest || latest.temp !== null) return '';
+    if (latest.tempOut) return '讀數超出合理範圍';
+    return '水溫探頭讀不到';
+  }
+
+  /* =====================================================================
+   * 純函式：圖表的區段切分與座標軸
+   * ===================================================================== */
+  /* 回傳 [[{t,v},...], ...]；值是 null 或相鄰點間隔超過 gapMs 就斷開 */
+  function segmentize(points, gapMs) {
+    var segs = [], cur = [], prevT = null;
+    for (var i = 0; i < points.length; i++) {
+      var p = points[i];
+      if (p.v === null) { if (cur.length) segs.push(cur); cur = []; prevT = null; continue; }
+      if (prevT !== null && p.t - prevT > gapMs) { segs.push(cur); cur = []; }
+      cur.push(p); prevT = p.t;
+    }
+    if (cur.length) segs.push(cur);
+    return segs;
+  }
+
+  var NICE = [0.1, 0.2, 0.25, 0.5, 1, 2, 2.5, 5, 10, 20, 25, 50];
+  function niceStep(raw) { for (var i = 0; i < NICE.length; i++) if (NICE[i] >= raw) return NICE[i]; return 100; }
+  function autoDomain(vals) {
+    var lo = Infinity, hi = -Infinity;
+    for (var i = 0; i < vals.length; i++) { if (vals[i] < lo) lo = vals[i]; if (vals[i] > hi) hi = vals[i]; }
+    if (hi - lo < 1) { var m = (lo + hi) / 2; lo = m - 0.5; hi = m + 0.5; }
+    var pad = (hi - lo) * 0.15; lo -= pad; hi += pad;
+    var step = niceStep((hi - lo) / 4);
+    lo = Math.floor(lo / step) * step; hi = Math.ceil(hi / step) * step;
+    var ticks = [];
+    for (var k = 0; lo + k * step <= hi + 1e-9; k++) ticks.push(Math.round((lo + k * step) * 100) / 100);
+    return { lo: lo, hi: hi, ticks: ticks, dec: step < 1 ? 1 : 0 };
+  }
+
+  var X_STEPS = [15, 30, 60, 120, 180, 240, 360, 720, 1440, 2880, 4320, 7200, 10080].map(function (m) { return m * 60e3; });
+  function xTicks(t0, t1, plotW) {
+    var max = Math.max(2, Math.floor(plotW / 62));
+    var step = X_STEPS[X_STEPS.length - 1];
+    for (var i = 0; i < X_STEPS.length; i++) { if ((t1 - t0) / X_STEPS[i] <= max) { step = X_STEPS[i]; break; } }
+    var out = [];
+    for (var t = Math.ceil((t0 + TZ_OFFSET) / step) * step - TZ_OFFSET; t <= t1; t += step) {
+      var d = local(t), midnight = d.getUTCHours() === 0 && d.getUTCMinutes() === 0;
+      out.push({ t: t, label: (step >= 864e5 || midnight) ? fmtMD(t) : fmtHM(t) });
+    }
+    return out;
+  }
+
+  /* 有資料的時間佔整段範圍的比例（用來提示「只有部分時段有資料」） */
+  function coverage(segs, span, gapMs, binMs) {
+    var unit = binMs || 60e3, covered = 0;
+    for (var i = 0; i < segs.length; i++) {
+      var s = segs[i];
+      covered += (s[s.length - 1].t - s[0].t) + unit;
+    }
+    return Math.min(1, covered / span);
+  }
+
+  /* =====================================================================
+   * 資料層：真正的網路請求，或 ?demo= 的假資料
+   * ===================================================================== */
+  function httpGet(url) {
+    var ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, FETCH_TIMEOUT_MS) : null;
+    return fetch(url, { cache: 'no-store', credentials: 'omit', signal: ctrl ? ctrl.signal : undefined })
+      .then(function (r) { return r.text().then(function (text) { return { ok: r.ok, status: r.status, text: text }; }); })
+      .catch(function (e) { throw new FeedError(e && e.name === 'AbortError' ? 'timeout' : 'network'); })
+      .finally(function () { if (timer) clearTimeout(timer); });
+  }
+
+  /* --- 假資料模式：只有網址帶 ?demo=<下列名稱之一> 才會啟用，畫面會標示 --- */
+  var DEMOS = {
+    'normal':     '正常',
+    'low':        '低水位',
+    'fault':      '水位計故障',
+    'uncal':      '水位計未校正',
+    'offline':    '離線（最新一筆是 10 分鐘前）',
+    'temp-null':  '水溫沒有讀數',
+    'level-null': '水位沒有讀數',
+    'empty':      '整段沒有資料',
+    'http-error': 'ThingSpeak 回 HTTP 錯誤',
+    'not-json':   '回應不是 JSON'
+  };
+  var demo = null;
+  try {
+    var q = new URLSearchParams(location.search).get('demo');
+    if (q && Object.prototype.hasOwnProperty.call(DEMOS, q)) demo = q;
+  } catch (e) { demo = null; }
+
+  function demoGet(url) {
+    var now = Date.now();
+    function feedText(feeds) { return JSON.stringify({ channel: { id: 0 }, feeds: feeds }); }
+    function iso(t) { var d = local(t); return d.getUTCFullYear() + '-' + pad2(d.getUTCMonth() + 1) + '-' + pad2(d.getUTCDate()) + 'T' + fmtHM(t) + ':' + pad2(d.getUTCSeconds()) + '+08:00'; }
+    function row(t, o) {
+      return { created_at: iso(t), entry_id: 1, field1: o.level === null ? null : String(o.level), field2: o.temp === null ? null : String(o.temp),
+        field3: String(o.low), field4: String(o.code), field5: '-58', field6: '140', field7: '1234', field8: '81' };
+    }
+    var cur = { level: 55, temp: 25.4, low: 0, code: 0 }, latestT = now - 20e3;
+    if (demo === 'low') cur = { level: 15, temp: 25.1, low: 1, code: 0 };
+    if (demo === 'fault') cur = { level: null, temp: 25.3, low: 0, code: 1 };
+    if (demo === 'uncal') cur = { level: null, temp: 25.3, low: 0, code: 2 };
+    if (demo === 'temp-null') cur = { level: 55, temp: null, low: 0, code: 0 };
+    if (demo === 'level-null') cur = { level: null, temp: 25.4, low: 0, code: 0 };
+    if (demo === 'offline') latestT = now - 10 * 60e3;
+    return new Promise(function (resolve) {
+      setTimeout(function () {
+        if (demo === 'http-error') return resolve({ ok: false, status: 500, text: '{"status":"500","error":"Internal Server Error"}' });
+        if (demo === 'not-json') return resolve({ ok: true, status: 200, text: '<html><body>Service Unavailable</body></html>' });
+        if (demo === 'empty') return resolve({ ok: true, status: 200, text: feedText([]) });
+        if (/results=1(&|$)/.test(url)) return resolve({ ok: true, status: 200, text: feedText([row(latestT, cur)]) });
+        var r = RANGES[0];
+        for (var i = 0; i < RANGES.length; i++) if (url.indexOf(RANGES[i].query) >= 0) r = RANGES[i];
+        var step = r.binMs || 60e3, n = Math.min(1500, Math.floor(r.spanMs / step)), feeds = [];
+        for (var k = n; k >= 0; k--) {
+          var t = latestT - k * step, f = k / n;
+          if (f > 0.42 && f < 0.55) continue;                      // 中間挖一段空洞，測斷線
+          var lv = Math.round((50 + 8 * Math.sin(f * 9)) / 5) * 5;
+          if (demo === 'low' && f < 0.15) lv = f < 0.08 ? 15 : 25;
+          var o = { level: lv, temp: Math.round((25 + 0.8 * Math.sin(f * 6 + 1)) * 10) / 10, low: 0, code: 0 };
+          if (k === 0) o = cur;
+          if ((demo === 'fault' || demo === 'uncal' || demo === 'level-null') && f < 0.1) o.level = null;
+          if (demo === 'temp-null' && f < 0.1) o.temp = null;
+          feeds.push(row(t, o));
+        }
+        resolve({ ok: true, status: 200, text: feedText(feeds) });
+      }, 250);
+    });
+  }
+
+  var get = demo ? demoGet : httpGet;
+  function fetchLatest() { return get(API + '?results=1&timezone=Asia%2FTaipei').then(parseFeed); }
+  function fetchRange(r) { return get(API + '?' + r.query + '&timezone=Asia%2FTaipei').then(parseFeed); }
+
+  /* =====================================================================
+   * 狀態
+   * ===================================================================== */
+  var state = {
+    latest: null, latestErr: null, loadedOnce: false,
+    range: RANGES[1], rangeData: null, rangeErr: null, rangeToken: 0,
+    hoverT: null
+  };
+  try {
+    var saved = localStorage.getItem(STORE_KEY);
+    for (var ri = 0; ri < RANGES.length; ri++) if (RANGES[ri].id === saved) state.range = RANGES[ri];
+  } catch (e) { /* 私密模式等情況讀不到，就用預設 */ }
+
+  /* =====================================================================
+   * 畫面：狀態、數字、裝置資訊
+   * ===================================================================== */
+  var $ = function (id) { return document.getElementById(id); };
+  var SVGNS = 'http://www.w3.org/2000/svg';
+  function svgEl(name, attrs, parent) {
+    var el = document.createElementNS(SVGNS, name);
+    for (var k in attrs) if (Object.prototype.hasOwnProperty.call(attrs, k)) el.setAttribute(k, attrs[k]);
+    if (parent) parent.appendChild(el);
+    return el;
+  }
+
+  /* 狀態圖示：形狀也不同，不只靠顏色 */
+  function statusIcon(tone) {
+    var svg = svgEl('svg', { viewBox: '0 0 28 28', 'aria-hidden': 'true' });
+    var color = 'var(--' + (tone === 'neutral' ? 'muted' : tone) + ')';
+    var stroke = { fill: 'none', stroke: '#fff', 'stroke-width': '2.6', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' };
+    if (tone === 'good') {
+      svgEl('circle', { cx: 14, cy: 14, r: 13, fill: color }, svg);
+      svgEl('path', Object.assign({ d: 'M8.5 14.5l3.6 3.6 7.4-8' }, stroke), svg);
+    } else if (tone === 'warning') {
+      svgEl('path', { d: 'M14 2.2c.7 0 1.3.4 1.7 1l11 19.3c.8 1.4-.2 3.1-1.7 3.1H3c-1.5 0-2.5-1.7-1.7-3.1l11-19.3c.4-.6 1-1 1.7-1z', fill: color }, svg);
+      svgEl('path', { d: 'M14 9.5v6.5', fill: 'none', stroke: '#0f1617', 'stroke-width': '2.6', 'stroke-linecap': 'round' }, svg);
+      svgEl('circle', { cx: 14, cy: 20.6, r: 1.6, fill: '#0f1617' }, svg);
+    } else if (tone === 'critical') {
+      svgEl('path', { d: 'M9.3 1.5h9.4l6.8 6.8v9.4l-6.8 6.8H9.3l-6.8-6.8V8.3z', fill: color, transform: 'translate(0 1)' }, svg);
+      svgEl('path', Object.assign({ d: 'M10 11l8 8M18 11l-8 8' }, stroke), svg);
+    } else {
+      /* serious（離線、讀不到）：圓形加一條橫線 */
+      svgEl('circle', { cx: 14, cy: 14, r: 13, fill: color }, svg);
+      svgEl('path', Object.assign({ d: 'M8.5 14h11' }, stroke), svg);
+    }
+    return svg;
+  }
+
+  function renderStatus() {
+    var now = Date.now();
+    var st = deriveStatus(state.latest, now, state.latestErr);
+    var icon = $('statusIcon');
+    while (icon.firstChild) icon.removeChild(icon.firstChild);
+    icon.appendChild(statusIcon(st.tone));
+    $('statusTitle').textContent = st.title;
+    $('statusDetail').textContent = st.detail;
+    var tline = $('statusTime');
+    if (state.latest) {
+      tline.textContent = fmtAgo(Math.max(0, now - state.latest.t)) + '更新・' + fmtStampSec(state.latest.t);
+    } else {
+      tline.textContent = state.latestErr ? '還沒有成功讀到資料' : '';
+    }
+    document.title = st.kind === 'ok' ? '魚缸監控' : '魚缸監控｜' + shortTitle(st.kind);
+
+    var notice = $('notice');
+    var anyErr = state.latestErr || state.rangeErr;
+    var showNotice = anyErr && !(st.kind === 'error');
+    if (showNotice) {
+      notice.textContent = '讀不到資料，稍後自動重試（' + errorText(anyErr) + '）。' + (state.latest ? '畫面上是上次成功讀到的資料。' : '');
+      notice.hidden = false;
+    } else {
+      notice.hidden = true;
+      notice.textContent = '';
+    }
+    $('readings').classList.toggle('stale', st.kind === 'offline');
+  }
+  function shortTitle(kind) {
+    return { offline: '離線', fault: '水位計故障', uncal: '未校正', low: '水位過低', error: '讀不到資料',
+      nodata: '沒有資料', nostate: '狀態不明', nolevel: '沒有水位' }[kind] || '注意';
+  }
+
+  function renderReadings() {
+    var L = state.latest;
+    var lv = $('levelValue'), tv = $('tempValue');
+    lv.textContent = L && L.level !== null ? fmtNum(L.level, 0) : '—';
+    tv.textContent = L && L.temp !== null ? fmtNum(L.temp, 1) : '—';
+    $('levelNote').textContent = L ? levelReason(L) : (state.latestErr ? '讀不到資料' : '');
+    $('tempNote').textContent = L ? tempReason(L) : (state.latestErr ? '讀不到資料' : '');
+    var meter = $('levelMeter'), fill = $('levelFill');
+    if (L && L.level !== null) {
+      fill.style.width = L.level + '%';
+      meter.setAttribute('aria-valuenow', String(L.level));
+      meter.setAttribute('aria-valuetext', fmtNum(L.level, 0) + ' mm');
+    } else {
+      fill.style.width = '0';
+      meter.removeAttribute('aria-valuenow');
+      meter.setAttribute('aria-valuetext', '沒有讀數');
+    }
+    meter.classList.toggle('low', !!(L && L.low === 1));
+
+    $('devWifi').textContent = L && L.rssi !== null ? L.rssi + ' dBm（' + wifiWord(L.rssi) + '）' : '—';
+    $('devUptime').textContent = L && L.uptime !== null ? fmtUptime(L.uptime) : '—';
+    $('devMem').textContent = L && L.mem !== null
+      ? Math.round(L.mem) + ' KB' + (L.minMem !== null ? '（開機以來最低 ' + Math.round(L.minMem) + ' KB）' : '')
+      : '—';
+  }
+
+  /* =====================================================================
+   * 圖表（SVG 自己畫）
+   * ===================================================================== */
+  var CHARTS = [
+    { key: 'level', title: '水位', unit: 'mm', dec: 0, area: true,
+      fixed: { lo: 0, hi: 100, ticks: [0, 50, 100], dec: 0 },
+      refs: [{ v: 20, label: '20 以下停過濾', tone: 'serious' }, { v: 35, label: '35 以上恢復', tone: 'axis' }] },
+    { key: 'temp', title: '水溫', unit: '°C', dec: 1, area: false, fixed: null, refs: [] }
+  ];
+  var M = { l: 34, r: 10, t: 10, b: 24 };
+
+  function buildChart(cfg) {
+    var wrap = document.createElement('div');
+    wrap.className = 'chart';
+    var head = document.createElement('div'); head.className = 'chart-head';
+    var h = document.createElement('h3'); h.textContent = cfg.title;
+    var u = document.createElement('span'); u.className = 'unit'; u.textContent = cfg.unit;
+    head.appendChild(h); head.appendChild(u);
+    var plot = document.createElement('div');
+    plot.className = 'plot';
+    plot.tabIndex = 0;
+    plot.setAttribute('role', 'img');
+    var svg = svgEl('svg', { 'aria-hidden': 'true', focusable: 'false' });
+    var tip = document.createElement('div'); tip.className = 'tip'; tip.hidden = true; tip.setAttribute('aria-hidden', 'true');
+    var tipV = document.createElement('div'); tipV.className = 'tv';
+    var tipKey = document.createElement('i');
+    var tipVal = document.createElement('span');
+    tipV.appendChild(tipKey); tipV.appendChild(tipVal);
+    var tipT = document.createElement('div'); tipT.className = 'tt';
+    tip.appendChild(tipV); tip.appendChild(tipT);
+    var empty = document.createElement('div'); empty.className = 'empty'; empty.hidden = true;
+    empty.textContent = '這段時間沒有資料';
+    var live = document.createElement('p'); live.className = 'sr-only'; live.setAttribute('aria-live', 'polite');
+    plot.appendChild(svg); plot.appendChild(tip); plot.appendChild(empty);
+    wrap.appendChild(head); wrap.appendChild(plot); wrap.appendChild(live);
+    var c = { cfg: cfg, el: wrap, plot: plot, svg: svg, tip: tip, tipVal: tipVal, tipT: tipT, empty: empty, live: live,
+      pts: [], geo: null, hoverG: null };
+    attachInteraction(c);
+    return c;
+  }
+
+  function drawChart(c, data, range, now) {
+    var cfg = c.cfg, svg = c.svg;
+    while (svg.firstChild) svg.removeChild(svg.firstChild);
+    c.geo = null; c.hoverG = null;
+    var W = c.plot.clientWidth, H = c.plot.clientHeight;
+    if (!W || !H) return;
+    svg.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
+
+    var t1 = now, t0 = now - range.spanMs;
+    var pts = [];
+    for (var i = 0; i < data.length; i++) {
+      if (data[i].t < t0 - range.gapMs || data[i].t > t1 + range.gapMs) continue;
+      pts.push({ t: data[i].t, v: data[i][cfg.key] });
+    }
+    var valid = pts.filter(function (p) { return p.v !== null; });
+    c.pts = valid;
+    if (!valid.length) {
+      c.empty.hidden = false;
+      c.plot.setAttribute('aria-label', cfg.title + '趨勢，' + range.name + '：這段時間沒有資料');
+      hideHover(c);
+      return;
+    }
+    c.empty.hidden = true;
+
+    var dom = cfg.fixed || autoDomain(valid.map(function (p) { return p.v; }));
+    var pw = W - M.l - M.r, ph = H - M.t - M.b;
+    function X(t) { return M.l + (t - t0) / (t1 - t0) * pw; }
+    function Y(v) { return M.t + (1 - (v - dom.lo) / (dom.hi - dom.lo)) * ph; }
+    c.geo = { X: X, Y: Y, t0: t0, t1: t1, W: W, H: H, pw: pw, ph: ph, range: range };
+
+    /* 格線與 Y 軸標 */
+    var g = svgEl('g', {}, svg);
+    dom.ticks.forEach(function (v) {
+      var y = Math.round(Y(v)) + 0.5;
+      svgEl('line', { x1: M.l, x2: W - M.r, y1: y, y2: y, stroke: v === dom.lo ? 'var(--axis)' : 'var(--grid)', 'stroke-width': 1 }, g);
+      var tx = svgEl('text', { x: M.l - 6, y: y + 4, 'text-anchor': 'end', class: 'tick' }, g);
+      tx.textContent = fmtNum(v, dom.dec);
+    });
+    /* X 軸標 */
+    xTicks(t0, t1, pw).forEach(function (tk) {
+      var x = X(tk.t);
+      if (x < M.l + 14 || x > W - M.r - 14) return;
+      var gx = Math.round(x) + 0.5;
+      svgEl('line', { x1: gx, x2: gx, y1: M.t, y2: M.t + ph, stroke: 'var(--grid)', 'stroke-width': 1 }, g);
+      var tx = svgEl('text', { x: x, y: H - 6, 'text-anchor': 'middle', class: 'tick' }, g);
+      tx.textContent = tk.label;
+    });
+    /* 門檻參考線 */
+    cfg.refs.forEach(function (r) {
+      var y = Math.round(Y(r.v)) + 0.5;
+      svgEl('line', { x1: M.l, x2: W - M.r, y1: y, y2: y, stroke: 'var(--' + r.tone + ')', 'stroke-width': 1, opacity: r.tone === 'serious' ? 0.9 : 1 }, g);
+      var tx = svgEl('text', { x: M.l + 6, y: y + 13, class: 'ref-label' }, g);
+      tx.textContent = r.label;
+    });
+
+    /* 資料：依中斷切段 */
+    var clipId = 'clip-' + cfg.key;
+    var defs = svgEl('defs', {}, svg);
+    var cp = svgEl('clipPath', { id: clipId }, defs);
+    svgEl('rect', { x: M.l, y: M.t - 6, width: pw + 6, height: ph + 12 }, cp);
+    var dg = svgEl('g', { 'clip-path': 'url(#' + clipId + ')' }, svg);
+    var segs = segmentize(pts, range.gapMs);
+    segs.forEach(function (s) {
+      if (s.length === 1) {
+        svgEl('circle', { cx: X(s[0].t), cy: Y(s[0].v), r: 3, fill: 'var(--accent)' }, dg);
+        return;
+      }
+      var d = '';
+      for (var k = 0; k < s.length; k++) d += (k ? 'L' : 'M') + X(s[k].t).toFixed(1) + ' ' + Y(s[k].v).toFixed(1);
+      if (cfg.area) {
+        var base = Y(dom.lo).toFixed(1);
+        svgEl('path', { d: d + 'L' + X(s[s.length - 1].t).toFixed(1) + ' ' + base + 'L' + X(s[0].t).toFixed(1) + ' ' + base + 'Z',
+          fill: 'var(--accent-wash)', stroke: 'none' }, dg);
+      }
+      svgEl('path', { d: d, fill: 'none', stroke: 'var(--accent)', 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }, dg);
+    });
+    /* 最新一點的端點強調 */
+    var last = valid[valid.length - 1];
+    svgEl('circle', { cx: X(last.t), cy: Y(last.v), r: 4, fill: 'var(--accent)', stroke: 'var(--bg)', 'stroke-width': 2 }, svg);
+
+    /* 懸停層 */
+    var hg = svgEl('g', { visibility: 'hidden' }, svg);
+    c.hoverLine = svgEl('line', { y1: M.t, y2: M.t + ph, stroke: 'var(--ink-2)', 'stroke-width': 1, opacity: 0.6 }, hg);
+    c.hoverDot = svgEl('circle', { r: 4.5, fill: 'var(--accent)', stroke: 'var(--bg)', 'stroke-width': 2 }, hg);
+    c.hoverG = hg;
+
+    /* 文字替代 */
+    var lo = Infinity, hi = -Infinity;
+    valid.forEach(function (p) { if (p.v < lo) lo = p.v; if (p.v > hi) hi = p.v; });
+    c.plot.setAttribute('aria-label', cfg.title + '趨勢，' + range.name + '，共 ' + valid.length + ' 筆，最低 ' + fmtNum(lo, cfg.dec) +
+      '、最高 ' + fmtNum(hi, cfg.dec) + '、最新 ' + fmtNum(last.v, cfg.dec) + ' ' + cfg.unit + '。可用左右方向鍵逐點查看。');
+    applyHover(c);
+  }
+
+  function nearestIndex(pts, t) {
+    var lo = 0, hi = pts.length - 1;
+    if (hi < 0) return -1;
+    while (lo < hi) { var mid = (lo + hi) >> 1; if (pts[mid].t < t) lo = mid + 1; else hi = mid; }
+    if (lo > 0 && Math.abs(pts[lo - 1].t - t) <= Math.abs(pts[lo].t - t)) lo--;
+    return lo;
+  }
+
+  function tipTime(t, range) {
+    if (!range.binMs) return fmtStamp(t);
+    var end = t + range.binMs;
+    var endLabel = fmtMD(end) === fmtMD(t) ? fmtHM(end) : fmtStamp(end);
+    return fmtStamp(t) + '–' + endLabel + ' 平均';
+  }
+
+  function hideHover(c) { if (c.hoverG) c.hoverG.setAttribute('visibility', 'hidden'); c.tip.hidden = true; }
+
+  function applyHover(c) {
+    if (state.hoverT === null || !c.geo || !c.pts.length) { hideHover(c); return null; }
+    var i = nearestIndex(c.pts, state.hoverT), p = c.pts[i], G = c.geo;
+    var x = G.X(p.t), y = G.Y(p.v);
+    c.hoverLine.setAttribute('x1', x); c.hoverLine.setAttribute('x2', x);
+    c.hoverDot.setAttribute('cx', x); c.hoverDot.setAttribute('cy', y);
+    c.hoverG.setAttribute('visibility', 'visible');
+    c.tipVal.textContent = fmtNum(p.v, c.cfg.dec) + ' ' + c.cfg.unit;
+    c.tipT.textContent = tipTime(p.t, G.range);
+    c.tip.hidden = false;
+    var tw = c.tip.offsetWidth, th = c.tip.offsetHeight;
+    var left = Math.max(0, Math.min(G.W - tw, x - tw / 2));
+    var top = y - th - 12;
+    if (top < 0) top = Math.min(G.H - th, y + 12);
+    c.tip.style.transform = 'translate(' + Math.round(left) + 'px,' + Math.round(top) + 'px)';
+    return { i: i, p: p };
+  }
+
+  function setHover(t) {
+    state.hoverT = t;
+    charts.forEach(applyHover);
+  }
+
+  function attachInteraction(c) {
+    var touchActive = false;
+    function fromEvent(ev) {
+      if (!c.geo) return;
+      var rect = c.plot.getBoundingClientRect();
+      var x = ev.clientX - rect.left, G = c.geo;
+      var t = G.t0 + (Math.max(M.l, Math.min(G.W - M.r, x)) - M.l) / G.pw * (G.t1 - G.t0);
+      setHover(t);
+    }
+    c.plot.addEventListener('pointermove', function (ev) { if (ev.pointerType !== 'touch' || touchActive) fromEvent(ev); });
+    c.plot.addEventListener('pointerdown', function (ev) { if (ev.pointerType === 'touch') { touchActive = true; fromEvent(ev); } });
+    c.plot.addEventListener('pointerup', function () { touchActive = false; });
+    c.plot.addEventListener('pointercancel', function () { touchActive = false; });
+    c.plot.addEventListener('pointerleave', function (ev) { if (ev.pointerType === 'mouse') setHover(null); });
+    c.plot.addEventListener('keydown', function (ev) {
+      if (!c.pts.length) return;
+      var i = state.hoverT === null ? c.pts.length - 1 : nearestIndex(c.pts, state.hoverT);
+      var n = c.pts.length, handled = true;
+      if (ev.key === 'ArrowLeft') i = Math.max(0, i - (ev.shiftKey ? 10 : 1));
+      else if (ev.key === 'ArrowRight') i = Math.min(n - 1, i + (ev.shiftKey ? 10 : 1));
+      else if (ev.key === 'Home') i = 0;
+      else if (ev.key === 'End') i = n - 1;
+      else if (ev.key === 'Escape') { setHover(null); c.live.textContent = ''; ev.preventDefault(); return; }
+      else handled = false;
+      if (!handled) return;
+      ev.preventDefault();
+      setHover(c.pts[i].t);
+      c.live.textContent = tipTime(c.pts[i].t, c.geo.range) + '，' + c.cfg.title + ' ' + fmtNum(c.pts[i].v, c.cfg.dec) + ' ' + c.cfg.unit;
+    });
+    c.plot.addEventListener('blur', function () { setHover(null); });
+  }
+  /* 點圖表以外的地方就收起提示（手機） */
+  document.addEventListener('pointerdown', function (ev) {
+    if (state.hoverT === null) return;
+    for (var i = 0; i < charts.length; i++) if (charts[i].plot.contains(ev.target)) return;
+    setHover(null);
+  });
+
+  var charts = CHARTS.map(buildChart);
+  charts.forEach(function (c) { $('charts').appendChild(c.el); });
+
+  function renderCharts() {
+    var rd = state.rangeData;
+    var data = rd && rd.id === state.range.id ? rd.points : [];
+    var now = rd ? rd.at : Date.now();
+    var emptyText = (!rd || rd.id !== state.range.id) && state.rangeErr ? '讀不到資料，稍後自動重試' : '這段時間沒有資料';
+    charts.forEach(function (c) { c.empty.textContent = emptyText; drawChart(c, data, state.range, now); });
+    /* 涵蓋率提示 */
+    var cov = $('coverage');
+    if (!rd || rd.id !== state.range.id) { cov.textContent = ''; return; }
+    var segs = segmentize(data.filter(function (p) { return p.t >= now - state.range.spanMs; })
+      .map(function (p) { return { t: p.t, v: p.level !== null ? p.level : p.temp }; }), state.range.gapMs);
+    var hasAny = segs.length > 0;
+    var frac = coverage(segs, state.range.spanMs, state.range.gapMs, state.range.binMs);
+    cov.textContent = hasAny && frac < 0.6 ? '這段時間只有部分時段有資料，圖上的空白表示那段時間沒有收到資料。' : '';
+  }
+
+  /* =====================================================================
+   * 時間範圍切換
+   * ===================================================================== */
+  var rangeButtons = RANGES.map(function (r) {
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = r.label;
+    b.setAttribute('aria-pressed', String(r.id === state.range.id));
+    b.addEventListener('click', function () { selectRange(r); });
+    $('ranges').appendChild(b);
+    return b;
+  });
+  function selectRange(r) {
+    if (r.id === state.range.id) return;
+    state.range = r;
+    rangeButtons.forEach(function (b, i) { b.setAttribute('aria-pressed', String(RANGES[i].id === r.id)); });
+    if (!demo) { try { localStorage.setItem(STORE_KEY, r.id); } catch (e) { /* 不能存就不存 */ } }
+    setHover(null);
+    loadRange();
+  }
+
+  function loadRange() {
+    var token = ++state.rangeToken, r = state.range;
+    charts.forEach(function (c) { c.plot.classList.add('loading'); });
+    return fetchRange(r).then(function (pts) {
+      if (token !== state.rangeToken) return;
+      state.rangeData = { id: r.id, points: pts, at: Date.now() };
+      state.rangeErr = null;
+    }, function (err) {
+      if (token !== state.rangeToken) return;
+      state.rangeErr = err;
+    }).then(function () {
+      if (token !== state.rangeToken) return;
+      charts.forEach(function (c) { c.plot.classList.remove('loading'); });
+      renderCharts();
+      renderStatus();
+    });
+  }
+
+  function loadLatest() {
+    return fetchLatest().then(function (rows) {
+      state.latest = rows.length ? rows[rows.length - 1] : null;
+      state.latestErr = null;
+    }, function (err) {
+      state.latestErr = err;
+    }).then(function () {
+      state.loadedOnce = true;
+      document.body.classList.remove('booting');
+      renderStatus();
+      renderReadings();
+    });
+  }
+
+  /* =====================================================================
+   * 自動更新：每 60 秒；分頁在背景時暫停，回到前景立刻更新
+   * ===================================================================== */
+  var refreshTimer = null, tickTimer = null, inflight = null;
+  function refresh() {
+    if (inflight) return inflight;
+    clearTimeout(refreshTimer);
+    inflight = Promise.all([loadLatest(), loadRange()]).then(function () {
+      inflight = null;
+      if (!document.hidden) refreshTimer = setTimeout(refresh, REFRESH_MS);
+    });
+    return inflight;
+  }
+  function startTick() { clearInterval(tickTimer); tickTimer = setInterval(function () { if (state.loadedOnce) renderStatus(); }, TICK_MS); }
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) { clearTimeout(refreshTimer); clearInterval(tickTimer); }
+    else { startTick(); refresh(); }
+  });
+
+  var resizeRaf = 0;
+  function onResize() { cancelAnimationFrame(resizeRaf); resizeRaf = requestAnimationFrame(renderCharts); }
+  if (typeof ResizeObserver === 'function') new ResizeObserver(onResize).observe($('charts'));
+  else window.addEventListener('resize', onResize);
+
+  if (demo) {
+    var flagEl = $('demoFlag');
+    flagEl.textContent = '示範資料：' + DEMOS[demo];
+    flagEl.hidden = false;
+    $('channelLink').removeAttribute('target');
+  }
+
+  /* 給本機測試用的唯讀介面（不影響畫面） */
+  window.fishtankMonitor = Object.freeze({
+    deriveStatus: deriveStatus, normalize: normalize, parseFeed: parseFeed, segmentize: segmentize,
+    state: function () { return { latest: state.latest, latestErr: state.latestErr, range: state.range.id,
+      rangeErr: state.rangeErr, rangePoints: state.rangeData ? state.rangeData.points.length : null, loadedOnce: state.loadedOnce }; }
+  });
+
+  startTick();
+  refresh();
+})();
+</script>
+</body>
+</html>
