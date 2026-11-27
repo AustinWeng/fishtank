@@ -259,7 +259,7 @@ body.booting .status-icon { background: var(--skeleton); border-radius: 50%; }
   </section>
 
   <footer class="foot">
-    <span>每 60 秒自動更新，時間為台灣時間。</span>
+    <span>每 20 秒自動更新，時間為台灣時間。</span>
     <a id="channelLink" href="https://thingspeak.mathworks.com/channels/3573331" rel="noopener noreferrer" target="_blank">ThingSpeak 原始資料</a>
   </footer>
 </main>
@@ -273,16 +273,33 @@ body.booting .status-icon { background: var(--skeleton); border-radius: 50%; }
   var CHANNEL = 3573331;
   var API = 'https://api.thingspeak.com/channels/' + CHANNEL + '/feeds.json';
   var TZ_OFFSET = 8 * 3600e3;          // Asia/Taipei 固定 UTC+8，沒有日光節約
-  var OFFLINE_MS = 6 * 60e3;           // 超過 6 分鐘沒新資料視為離線
-  var REFRESH_MS = 60e3;
-  var TICK_MS = 10e3;                  // 「N 秒前」與離線判斷的本機重算間隔
+  /* 超過 6 分鐘沒新資料視為離線。韌體連續上傳失敗 3 次後改成 5 分鐘才試一次，
+     那段期間頁面顯示離線，是如實反映「超過 6 分鐘沒有收到資料」。門檻不要比 5 分鐘短。 */
+  var OFFLINE_MS = 6 * 60e3;
+  var RAW_STEP_MS = 20e3;              // 控制器的上傳週期（原始資料相鄰兩筆的間隔）
+  /* 控制器每 20 秒上傳一筆。ThingSpeak 的回應沒有壓縮（每筆約 170 bytes），
+     所以只有「最新一筆」跟著 20 秒抓；範圍資料照各範圍的 refreshMs 重抓，
+     原始資料的範圍（6 小時）在兩次重抓之間把每次抓到的最新一筆接到圖的尾端。 */
+  var LATEST_REFRESH_MS = 20e3;        // 最新一筆
+  var RANGE_RETRY_MS = 60e3;           // 範圍資料抓失敗後多久重試（各範圍一樣）
+  var TICK_MS = 5e3;                   // 「N 秒前」與離線判斷的本機重算間隔
   var FETCH_TIMEOUT_MS = 15e3;
   var STORE_KEY = 'fishtank-monitor.range';
+  /* 分段查詢：ThingSpeak 是先取視窗內最近 8000 筆原始資料再做平均，20 秒一筆時 8000 筆只有約 44 小時，
+     所以 7 天、30 天拆成固定 32 小時的段來查（就算 15 秒一筆，一段也只有 7680 筆）。
+     第 k 段是 [k*SEG_MS, (k+1)*SEG_MS)，對齊 epoch；32 小時是 30 分鐘與 240 分鐘的整數倍，
+     ThingSpeak 的平均格也對齊 epoch（2026-11-27 用 curl 實測），所以不會有一格被切在兩段。 */
+  var SEG_MS = 32 * 3600e3;
+  var SEG_MAX_PARALLEL = 4;            // 同時送出的分段請求上限
+  var SEG_SETTLE_MS = 60e3;            // 段尾早於現在至少這麼久，才當成已結束、可以快取
+  /* binMs 是 ThingSpeak average= 的格寬（0 表示原始資料）；平均資料的時間是每一格的起點。
+     refreshMs：這個範圍多久重抓一次（失敗時一律 RANGE_RETRY_MS 後重試）。
+     segmented：分段查詢，query 只放 average=，start／end 由 segQuery() 補上。 */
   var RANGES = [
-    { id: '6h',  label: '6 小時',  name: '近 6 小時',  query: 'minutes=360',        spanMs: 6 * 3600e3,  binMs: 0,           gapMs: 6 * 60e3 },
-    { id: '24h', label: '24 小時', name: '近 24 小時', query: 'minutes=1440',       spanMs: 24 * 3600e3, binMs: 0,           gapMs: 6 * 60e3 },
-    { id: '7d',  label: '7 天',    name: '近 7 天',    query: 'days=7&average=30',  spanMs: 7 * 864e5,   binMs: 30 * 60e3,   gapMs: 3 * 30 * 60e3 },
-    { id: '30d', label: '30 天',   name: '近 30 天',   query: 'days=30&average=240', spanMs: 30 * 864e5, binMs: 240 * 60e3,  gapMs: 3 * 240 * 60e3 }
+    { id: '6h',  label: '6 小時',  name: '近 6 小時',  query: 'minutes=360',             spanMs: 6 * 3600e3,  binMs: 0,          gapMs: 6 * 60e3,       refreshMs: 5 * 60e3, segmented: false },
+    { id: '24h', label: '24 小時', name: '近 24 小時', query: 'minutes=1440&average=10', spanMs: 24 * 3600e3, binMs: 10 * 60e3,  gapMs: 15 * 60e3,      refreshMs: 60e3,     segmented: false },
+    { id: '7d',  label: '7 天',    name: '近 7 天',    query: 'average=30',              spanMs: 7 * 864e5,   binMs: 30 * 60e3,  gapMs: 3 * 30 * 60e3,  refreshMs: 5 * 60e3, segmented: true },
+    { id: '30d', label: '30 天',   name: '近 30 天',   query: 'average=240',             spanMs: 30 * 864e5,  binMs: 240 * 60e3, gapMs: 3 * 240 * 60e3, refreshMs: 5 * 60e3, segmented: true }
   ];
 
   /* =====================================================================
@@ -473,12 +490,54 @@ body.booting .status-icon { background: var(--skeleton); border-radius: 50%; }
 
   /* 有資料的時間佔整段範圍的比例（用來提示「只有部分時段有資料」） */
   function coverage(segs, span, gapMs, binMs) {
-    var unit = binMs || 60e3, covered = 0;
+    var unit = binMs || RAW_STEP_MS, covered = 0;
     for (var i = 0; i < segs.length; i++) {
       var s = segs[i];
       covered += (s[s.length - 1].t - s[0].t) + unit;
     }
     return Math.min(1, covered / span);
+  }
+
+  /* 把最新一筆接到原始資料範圍的尾端，讓 6 小時圖不必重新下載整段就能往前推進。
+   *   rd：{ id, points, at }（points 依時間排序、normalize 過）或 null
+   *   rangeErr：範圍資料目前的錯誤或 null；range：目前選的範圍
+   *   latest：normalize 過的最新一筆或 null；now：現在的毫秒時間
+   * 能接時回傳新的 { id, points, at }（不改動傳進來的 rd），不能接時回傳 null：
+   * 範圍資料還沒載入、處於錯誤狀態、不是目前的範圍、是有平均的範圍、
+   * 或最新一筆沒有比最後一點新（相同時間不重複接）、本身已在範圍之外。
+   * 接上後丟掉比 now - spanMs - gapMs 更舊的點（drawChart 也是畫到這個邊界為止）。 */
+  function appendLatest(rd, rangeErr, range, latest, now) {
+    if (!rd || rangeErr || !latest || !range || range.binMs || rd.id !== range.id) return null;
+    var pts = rd.points, lastT = pts.length ? pts[pts.length - 1].t : -Infinity;
+    var cutoff = now - range.spanMs - range.gapMs, start = 0;
+    if (!(latest.t > lastT) || latest.t < cutoff) return null;
+    while (start < pts.length && pts[start].t < cutoff) start++;
+    var next = pts.slice(start);
+    next.push(latest);
+    return { id: rd.id, points: next, at: now };
+  }
+
+  /* 分段查詢：這個範圍在 now 時要用到的段編號（由舊到新）。
+     從 now - spanMs - gapMs 起算（drawChart 畫到這個邊界為止），到包含 now 的那一段。 */
+  function segmentKeys(range, now) {
+    var k0 = Math.floor((now - range.spanMs - range.gapMs) / SEG_MS), k1 = Math.floor(now / SEG_MS), out = [];
+    for (var k = k0; k <= k1; k++) out.push(k);
+    return out;
+  }
+  /* ThingSpeak 的 start 與 end 都包含在內（2026-11-27 實測），所以 end 取段尾前 1 秒。
+     用 ISO 加 Z 的寫法：不論帶不帶 timezone 參數都當成 UTC（純「YYYY-MM-DD HH:MM:SS」會跟著 timezone 參數解讀）。 */
+  function isoZ(t) { return new Date(t).toISOString().slice(0, 19) + 'Z'; }
+  function segQuery(range, k) { return 'start=' + isoZ(k * SEG_MS) + '&end=' + isoZ((k + 1) * SEG_MS - 1e3) + '&' + range.query; }
+  /* 段尾早於 now 至少 SEG_SETTLE_MS，資料就不會再變，可以快取 */
+  function segSettled(k, now) { return (k + 1) * SEG_MS <= now - SEG_SETTLE_MS; }
+  /* 合併各段的點：依時間排序，相同時間戳只留一筆（保留先出現的） */
+  function mergeSegments(lists) {
+    var all = [];
+    for (var i = 0; i < lists.length; i++) for (var j = 0; j < lists[i].length; j++) all.push(lists[i][j]);
+    all.sort(function (a, b) { return a.t - b.t; });
+    var out = [];
+    for (var n = 0; n < all.length; n++) if (!out.length || out[out.length - 1].t !== all[n].t) out.push(all[n]);
+    return out;
   }
 
   /* =====================================================================
@@ -511,6 +570,7 @@ body.booting .status-icon { background: var(--skeleton); border-radius: 50%; }
     var q = new URLSearchParams(location.search).get('demo');
     if (q && Object.prototype.hasOwnProperty.call(DEMOS, q)) demo = q;
   } catch (e) { demo = null; }
+  var demoStart = Date.now();          // offline 示範：最後一筆固定在開頁時的 10 分鐘前，之後不再有新資料
 
   function demoGet(url) {
     var now = Date.now();
@@ -526,18 +586,31 @@ body.booting .status-icon { background: var(--skeleton); border-radius: 50%; }
     if (demo === 'uncal') cur = { level: null, temp: 25.3, low: 0, code: 2 };
     if (demo === 'temp-null') cur = { level: 55, temp: null, low: 0, code: 0 };
     if (demo === 'level-null') cur = { level: null, temp: 25.4, low: 0, code: 0 };
-    if (demo === 'offline') latestT = now - 10 * 60e3;
+    if (demo === 'offline') latestT = demoStart - 10 * 60e3;
     return new Promise(function (resolve) {
       setTimeout(function () {
         if (demo === 'http-error') return resolve({ ok: false, status: 500, text: '{"status":"500","error":"Internal Server Error"}' });
         if (demo === 'not-json') return resolve({ ok: true, status: 200, text: '<html><body>Service Unavailable</body></html>' });
         if (demo === 'empty') return resolve({ ok: true, status: 200, text: feedText([]) });
         if (/results=1(&|$)/.test(url)) return resolve({ ok: true, status: 200, text: feedText([row(latestT, cur)]) });
-        var r = RANGES[0];
-        for (var i = 0; i < RANGES.length; i++) if (url.indexOf(RANGES[i].query) >= 0) r = RANGES[i];
-        var step = r.binMs || 60e3, n = Math.min(1500, Math.floor(r.spanMs / step)), feeds = [];
-        for (var k = n; k >= 0; k--) {
-          var t = latestT - k * step, f = k / n;
+        /* 分段查詢（start、end、average）：照格寬找範圍，只回視窗內的格；其他照 query 找範圍 */
+        var r = RANGES[0], sM = /[?&]start=([^&]+)/.exec(url), eM = /[?&]end=([^&]+)/.exec(url), ws = 0, we = 0;
+        if (sM && eM) {
+          var aM = /[?&]average=(\d+)/.exec(url), bin = aM ? Number(aM[1]) * 60e3 : 0;
+          for (var j = 0; j < RANGES.length; j++) if (RANGES[j].segmented && RANGES[j].binMs === bin) r = RANGES[j];
+          ws = Date.parse(decodeURIComponent(sM[1])); we = Date.parse(decodeURIComponent(eM[1]));
+        } else {
+          for (var i = 0; i < RANGES.length; i++) if (url.indexOf('?' + RANGES[i].query + '&') >= 0) r = RANGES[i];
+        }
+        /* 原始資料照控制器的上傳週期 20 秒一筆；有平均的範圍一格一筆，
+           時間和 ThingSpeak 一樣是每一格的起點（對齊 epoch），最後一格還沒滿 */
+        var step = r.binMs || RAW_STEP_MS, n = Math.min(1500, Math.floor(r.spanMs / step)), feeds = [];
+        var base = r.binMs ? Math.floor(latestT / step) * step : latestT;
+        var kFrom = n, kTo = 0;
+        if (sM && eM) { kFrom = Math.floor((base - ws) / step); kTo = Math.max(0, Math.ceil((base - we) / step)); }
+        for (var k = kFrom; k >= kTo; k--) {
+          var t = base - k * step, f = k / n;
+          if (sM && eM && (t < ws || t > we)) continue;
           if (f > 0.42 && f < 0.55) continue;                      // 中間挖一段空洞，測斷線
           var lv = Math.round((50 + 8 * Math.sin(f * 9)) / 5) * 5;
           if (demo === 'low' && f < 0.15) lv = f < 0.08 ? 15 : 25;
@@ -554,14 +627,63 @@ body.booting .status-icon { background: var(--skeleton); border-radius: 50%; }
 
   var get = demo ? demoGet : httpGet;
   function fetchLatest() { return get(API + '?results=1&timezone=Asia%2FTaipei').then(parseFeed); }
-  function fetchRange(r) { return get(API + '?' + r.query + '&timezone=Asia%2FTaipei').then(parseFeed); }
+  function fetchSegment(r, k) { return get(API + '?' + segQuery(r, k) + '&timezone=Asia%2FTaipei').then(parseFeed); }
+
+  /* 已結束的段的快取（只放記憶體，關掉分頁就沒了）。key 是「格寬:段編號」，值是 parseFeed 過的點 */
+  var segCache = {};
+  function segKey(r, k) { return r.binMs + ':' + k; }
+
+  /* isCurrent()：這次載入是否還是最新的一次；被切換範圍取代後不再送新的段、結果也不寫進快取。
+     已快取的段不重抓，所以平常只會抓「包含現在」的那一段；同時最多 SEG_MAX_PARALLEL 個請求。
+     任一段失敗：等已送出的請求都結束後，以第一個錯誤失敗（沒送出的段不再送）；成功的已結束段留在快取。 */
+  function fetchSegmented(r, isCurrent) {
+    var now = Date.now(), keys = segmentKeys(r, now), lists = {}, todo = [], wanted = {};
+    keys.forEach(function (k) {
+      var key = segKey(r, k);
+      wanted[key] = true;
+      if (segCache[key]) lists[k] = segCache[key]; else todo.push(k);
+    });
+    /* 已經不在這個範圍裡的舊段從快取丟掉，記憶體不會一直長 */
+    Object.keys(segCache).forEach(function (key) {
+      if (key.indexOf(r.binMs + ':') === 0 && !wanted[key]) delete segCache[key];
+    });
+    return new Promise(function (resolve, reject) {
+      var next = 0, active = 0, firstErr = null;
+      function pump() {
+        try {
+          while (active < SEG_MAX_PARALLEL && next < todo.length && !firstErr && isCurrent()) launch(todo[next++]);
+          if (active === 0) {
+            if (firstErr) reject(firstErr);
+            else resolve(mergeSegments(keys.map(function (k) { return lists[k] || []; })));
+          }
+        } catch (e) { reject(e); }       // 不論如何都要結束，排程才不會卡住
+      }
+      function launch(k) {
+        active++;
+        fetchSegment(r, k).then(function (pts) {
+          if (!isCurrent()) return;
+          lists[k] = pts;
+          if (segSettled(k, now)) segCache[segKey(r, k)] = pts;
+        }, function (err) {
+          if (!firstErr) firstErr = err;
+        }).then(function () { active--; pump(); });
+      }
+      pump();
+    });
+  }
+  function fetchRange(r, isCurrent) {
+    if (r.segmented) return fetchSegmented(r, isCurrent);
+    return get(API + '?' + r.query + '&timezone=Asia%2FTaipei').then(parseFeed);
+  }
 
   /* =====================================================================
    * 狀態
    * ===================================================================== */
   var state = {
     latest: null, latestErr: null, loadedOnce: false,
-    range: RANGES[1], rangeData: null, rangeErr: null, rangeToken: 0,
+    latestDoneAt: null,                // 最新一筆的請求最後一次結束（成功或失敗）的時間
+    range: RANGES[0], rangeData: null, rangeErr: null, rangeToken: 0,
+    rangeLoadedAt: null,               // 範圍資料最後一次成功下載的時間（接上最新一筆不算）
     hoverT: null
   };
   try {
@@ -604,8 +726,16 @@ body.booting .status-icon { background: var(--skeleton); border-radius: 50%; }
     return svg;
   }
 
+  /* 最新一筆的請求還在飛，而且距離上一次請求結束已超過兩個輪詢週期（例如分頁在背景很久才回來）：
+     畫面上的資料是很久以前的，這時重算會先誤報離線，所以等請求回來再說 */
+  function latestCatchingUp(now) {
+    return !!latestInflight && state.latestDoneAt !== null && now - state.latestDoneAt > 2 * LATEST_REFRESH_MS;
+  }
+
   function renderStatus() {
     var now = Date.now();
+    if (!state.loadedOnce) return;     // 第一次載入完成前維持骨架畫面
+    if (latestCatchingUp(now)) { $('statusTime').textContent = '更新中…'; return; }
     var st = deriveStatus(state.latest, now, state.latestErr);
     var icon = $('statusIcon');
     while (icon.firstChild) icon.removeChild(icon.firstChild);
@@ -806,9 +936,11 @@ body.booting .status-icon { background: var(--skeleton); border-radius: 50%; }
     return lo;
   }
 
-  function tipTime(t, range) {
+  /* 平均資料的 t 是格的起點；最後一格還沒滿時，結束時間用圖表右端（資料下載的時間） */
+  function tipTime(t, range, endT) {
     if (!range.binMs) return fmtStamp(t);
     var end = t + range.binMs;
+    if (endT && endT > t && endT < end) end = endT;
     var endLabel = fmtMD(end) === fmtMD(t) ? fmtHM(end) : fmtStamp(end);
     return fmtStamp(t) + '–' + endLabel + ' 平均';
   }
@@ -823,7 +955,7 @@ body.booting .status-icon { background: var(--skeleton); border-radius: 50%; }
     c.hoverDot.setAttribute('cx', x); c.hoverDot.setAttribute('cy', y);
     c.hoverG.setAttribute('visibility', 'visible');
     c.tipVal.textContent = fmtNum(p.v, c.cfg.dec) + ' ' + c.cfg.unit;
-    c.tipT.textContent = tipTime(p.t, G.range);
+    c.tipT.textContent = tipTime(p.t, G.range, G.t1);
     c.tip.hidden = false;
     var tw = c.tip.offsetWidth, th = c.tip.offsetHeight;
     var left = Math.max(0, Math.min(G.W - tw, x - tw / 2));
@@ -865,7 +997,7 @@ body.booting .status-icon { background: var(--skeleton); border-radius: 50%; }
       if (!handled) return;
       ev.preventDefault();
       setHover(c.pts[i].t);
-      c.live.textContent = tipTime(c.pts[i].t, c.geo.range) + '，' + c.cfg.title + ' ' + fmtNum(c.pts[i].v, c.cfg.dec) + ' ' + c.cfg.unit;
+      c.live.textContent = tipTime(c.pts[i].t, c.geo.range, c.geo.t1) + '，' + c.cfg.title + ' ' + fmtNum(c.pts[i].v, c.cfg.dec) + ' ' + c.cfg.unit;
     });
     c.plot.addEventListener('blur', function () { setHover(null); });
   }
@@ -913,34 +1045,50 @@ body.booting .status-icon { background: var(--skeleton); border-radius: 50%; }
     rangeButtons.forEach(function (b, i) { b.setAttribute('aria-pressed', String(RANGES[i].id === r.id)); });
     if (!demo) { try { localStorage.setItem(STORE_KEY, r.id); } catch (e) { /* 不能存就不存 */ } }
     setHover(null);
-    loadRange();
+    refreshRange();
   }
 
+  /* 程式本身的例外（不是網路錯誤）：記到主控台就好，排程照常走 */
+  function reportError(e) { try { console.error('[fishtank-monitor]', e); } catch (x) { /* 沒有主控台就算了 */ } }
+  /* 同步丟出的例外也轉成 rejected promise，讓呼叫端只要處理一種情況 */
+  function attempt(fn) { try { return Promise.resolve(fn()); } catch (e) { return Promise.reject(e); } }
+
+  /* 回傳的 promise 在這次請求仍是最新的一次時給 true；被切換範圍取代時給 false（結果已丟掉） */
   function loadRange() {
     var token = ++state.rangeToken, r = state.range;
+    function isCurrent() { return token === state.rangeToken; }
     charts.forEach(function (c) { c.plot.classList.add('loading'); });
-    return fetchRange(r).then(function (pts) {
-      if (token !== state.rangeToken) return;
-      state.rangeData = { id: r.id, points: pts, at: Date.now() };
+    return attempt(function () { return fetchRange(r, isCurrent); }).then(function (pts) {
+      if (!isCurrent()) return;
+      var at = Date.now(), rd = { id: r.id, points: pts, at: at };
+      state.rangeLoadedAt = at;
       state.rangeErr = null;
+      /* 原始資料的範圍：最新一筆比剛下載的最後一點新就接上，圖尾不會落後大數字一筆 */
+      state.rangeData = appendLatest(rd, null, r, state.latest, at) || rd;
     }, function (err) {
-      if (token !== state.rangeToken) return;
+      if (!isCurrent()) return;
       state.rangeErr = err;
-    }).then(function () {
-      if (token !== state.rangeToken) return;
+    }).catch(reportError).then(function () {
+      if (!isCurrent()) return false;
       charts.forEach(function (c) { c.plot.classList.remove('loading'); });
       renderCharts();
       renderStatus();
+      return true;
     });
   }
 
   function loadLatest() {
-    return fetchLatest().then(function (rows) {
+    return attempt(fetchLatest).then(function (rows) {
+      state.latestDoneAt = Date.now();
       state.latest = rows.length ? rows[rows.length - 1] : null;
       state.latestErr = null;
+      /* 原始資料的範圍：把這一筆接到圖的尾端（有平均的範圍、範圍資料錯誤或還沒載入時不接） */
+      var next = appendLatest(state.rangeData, state.rangeErr, state.range, state.latest, Date.now());
+      if (next) { state.rangeData = next; renderCharts(); }
     }, function (err) {
+      state.latestDoneAt = Date.now();
       state.latestErr = err;
-    }).then(function () {
+    }).catch(reportError).then(function () {
       state.loadedOnce = true;
       document.body.classList.remove('booting');
       renderStatus();
@@ -949,22 +1097,47 @@ body.booting .status-icon { background: var(--skeleton); border-radius: 50%; }
   }
 
   /* =====================================================================
-   * 自動更新：每 60 秒；分頁在背景時暫停，回到前景立刻更新
+   * 自動更新：最新一筆每 20 秒；範圍資料照各範圍的 refreshMs（24 小時 60 秒、其他 5 分鐘），
+   * 失敗時 60 秒後重試。分頁在背景時兩種都暫停，回到前景兩種都立刻更新。
+   * 同一種請求不重疊；切換範圍時直接送新的範圍請求，舊的結果由 rangeToken 丟掉。
+   * 不論成功、失敗或程式丟例外，都會清掉「請求中」的旗標並排下一次，輪詢不會停住。
    * ===================================================================== */
-  var refreshTimer = null, tickTimer = null, inflight = null;
-  function refresh() {
-    if (inflight) return inflight;
-    clearTimeout(refreshTimer);
-    inflight = Promise.all([loadLatest(), loadRange()]).then(function () {
-      inflight = null;
-      if (!document.hidden) refreshTimer = setTimeout(refresh, REFRESH_MS);
+  var latestTimer = null, rangeTimer = null, tickTimer = null, latestInflight = null, rangeInflight = null;
+  function refreshLatest() {
+    if (latestInflight) return latestInflight;
+    clearTimeout(latestTimer);
+    var mine = attempt(loadLatest).catch(reportError).then(function () {
+      if (latestInflight === mine) latestInflight = null;
+      if (!document.hidden) { clearTimeout(latestTimer); latestTimer = setTimeout(refreshLatest, LATEST_REFRESH_MS); }
     });
-    return inflight;
+    latestInflight = mine;
+    return mine;
   }
-  function startTick() { clearInterval(tickTimer); tickTimer = setInterval(function () { if (state.loadedOnce) renderStatus(); }, TICK_MS); }
+  /* 不檢查 rangeInflight：切換範圍時要立刻送；計時與回到前景時由 timedRange／呼叫端先檢查 */
+  function refreshRange() {
+    clearTimeout(rangeTimer);
+    var p = attempt(loadRange), token = state.rangeToken;
+    var mine = p.catch(reportError).then(function () {
+      if (token !== state.rangeToken) return;   // 已被較新的範圍請求取代，排程交給那一次
+      rangeInflight = null;
+      if (!document.hidden) {
+        clearTimeout(rangeTimer);
+        rangeTimer = setTimeout(timedRange, state.rangeErr ? RANGE_RETRY_MS : state.range.refreshMs);
+      }
+    });
+    rangeInflight = mine;
+    return mine;
+  }
+  function timedRange() { if (!rangeInflight) refreshRange(); }
+  function refresh() {
+    var a = refreshLatest();
+    var b = rangeInflight || refreshRange();
+    return Promise.all([a, b]);
+  }
+  function startTick() { clearInterval(tickTimer); tickTimer = setInterval(function () { if (state.loadedOnce) attempt(renderStatus).catch(reportError); }, TICK_MS); }
   document.addEventListener('visibilitychange', function () {
-    if (document.hidden) { clearTimeout(refreshTimer); clearInterval(tickTimer); }
-    else { startTick(); refresh(); }
+    if (document.hidden) { clearTimeout(latestTimer); clearTimeout(rangeTimer); clearInterval(tickTimer); }
+    else { startTick(); refresh(); attempt(renderStatus).catch(reportError); }
   });
 
   var resizeRaf = 0;
@@ -982,8 +1155,28 @@ body.booting .status-icon { background: var(--skeleton); border-radius: 50%; }
   /* 給本機測試用的唯讀介面（不影響畫面） */
   window.fishtankMonitor = Object.freeze({
     deriveStatus: deriveStatus, normalize: normalize, parseFeed: parseFeed, segmentize: segmentize,
-    state: function () { return { latest: state.latest, latestErr: state.latestErr, range: state.range.id,
-      rangeErr: state.rangeErr, rangePoints: state.rangeData ? state.rangeData.points.length : null, loadedOnce: state.loadedOnce }; }
+    appendLatest: appendLatest, segmentKeys: segmentKeys, segQuery: segQuery, mergeSegments: mergeSegments,
+    config: Object.freeze({
+      latestRefreshMs: LATEST_REFRESH_MS, rangeRetryMs: RANGE_RETRY_MS,
+      tickMs: TICK_MS, offlineMs: OFFLINE_MS, rawStepMs: RAW_STEP_MS,
+      segMs: SEG_MS, segMaxParallel: SEG_MAX_PARALLEL, segSettleMs: SEG_SETTLE_MS,
+      defaultRange: RANGES[0].id,
+      ranges: Object.freeze(RANGES.map(function (r) {
+        return Object.freeze({ id: r.id, query: r.query, spanMs: r.spanMs, binMs: r.binMs, gapMs: r.gapMs,
+          refreshMs: r.refreshMs, segmented: r.segmented });
+      }))
+    }),
+    state: function () {
+      var rd = state.rangeData;
+      return { latest: state.latest, latestErr: state.latestErr, range: state.range.id,
+        rangeErr: state.rangeErr, rangePoints: rd ? rd.points.length : null, loadedOnce: state.loadedOnce,
+        rangeLoadedAt: state.rangeLoadedAt,
+        rangeFirstT: rd && rd.points.length ? rd.points[0].t : null,
+        rangeLastT: rd && rd.points.length ? rd.points[rd.points.length - 1].t : null,
+        segCached: Object.keys(segCache).length };
+    },
+    /* 測試用：目前範圍資料的時間戳（複本） */
+    rangeTimes: function () { return state.rangeData ? state.rangeData.points.map(function (p) { return p.t; }) : []; }
   });
 
   startTick();
